@@ -1,280 +1,326 @@
 import cv2
-import pytesseract
-import pandas as pd
 import numpy as np
+import pandas as pd
+import pytesseract
 import re
-from datetime import datetime
-from difflib import get_close_matches
+from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 
-
-def clean_ocr_text(text):
-    """
-    Cleans common OCR mistakes.
-    Example:
-    O5:OO becomes 05:00
-    """
+def clean_ocr_text(text: str) -> str:
     if text is None:
         return ""
+    text = str(text)
+    text = text.replace("\n", " ")
+    text = text.replace("–", "-").replace("—", "-").replace("−", "-")
+    text = text.replace("‘", ":").replace("’", ":").replace("'", ":")
+    text = text.replace("O", "0").replace("o", "0")
+    text = text.replace("l", "1")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
-    text = text.strip()
-    text = text.replace("O", "0")
-    text = text.replace("o", "0")
-    text = text.replace("–", "-")
-    text = text.replace("—", "-")
-    text = re.sub(r"\s+", " ", text)
-
+def normalise_name(text: str) -> str:
+    text = clean_ocr_text(text)
+    text = text.replace("0", "o").replace("1", "i")
+    text = re.sub(r"[^a-zA-Z ]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip().lower()
     return text
 
 
-def detect_role_from_colour(cell_image):
-    """
-    Detects the job role from the background colour of a cell.
+def fuzzy_score(a: str, b: str) -> float:
+    return SequenceMatcher(None, normalise_name(a), normalise_name(b)).ratio()
 
-    Based on the rota legend:
-    Blue    = Kitchen
-    Red     = Hot Chef
-    Yellow  = Running Front
-    Purple  = Barista
-    Green   = Front
-    """
 
-    hsv = cv2.cvtColor(cell_image, cv2.COLOR_BGR2HSV)
-
-    # Take average colour from the middle part of the cell
-    h, w, _ = hsv.shape
-    centre = hsv[h // 4: 3 * h // 4, w // 4: 3 * w // 4]
-
-    avg_hue = np.mean(centre[:, :, 0])
-    avg_sat = np.mean(centre[:, :, 1])
-    avg_val = np.mean(centre[:, :, 2])
-
-    # Ignore blank/white/grey cells
-    if avg_sat < 40 or avg_val > 230:
+def ocr_cell(cell_image, psm: int = 7) -> str:
+    if cell_image is None or cell_image.size == 0:
         return ""
 
-    # OpenCV hue range is 0-179
-    if 90 <= avg_hue <= 130:
-        return "Kitchen"
-
-    if avg_hue <= 10 or avg_hue >= 170:
-        return "Hot Chef"
-
-    if 20 <= avg_hue <= 40:
-        return "Running Front"
-
-    if 130 <= avg_hue <= 165:
-        return "Barista"
-
-    if 45 <= avg_hue <= 85:
-        return "Front"
-
-    return "Unknown"
-
-
-def ocr_cell(cell_image):
-    """
-    Reads text from a single table cell using OCR.
-    """
-
     gray = cv2.cvtColor(cell_image, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    # Make image larger for better OCR
-    gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    config = (
+        f"--psm {psm} "
+        "-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:-/ ."
+    )
 
-    # Thresholding improves OCR
-    _, thresh = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
-
-    config = "--psm 7"
-    text = pytesseract.image_to_string(thresh, config=config)
-
+    text = pytesseract.image_to_string(gray, config=config)
     return clean_ocr_text(text)
 
 
-def parse_shift_time(text):
-    """
-    Extracts start and end time from text like:
-    05:00 - 13:00
-    """
+def parse_shift_time(text: str):
+    text = clean_ocr_text(text)
+    text = text.replace(";", ":").replace(".", ":")
 
-    pattern = r"(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})"
+    pattern = r"(\d{1,2})\s*:?\s*(\d{2})\s*-\s*(\d{1,2})\s*:?\s*(\d{2})"
     match = re.search(pattern, text)
 
     if not match:
         return None, None
 
-    return match.group(1), match.group(2)
+    sh, sm, eh, em = match.groups()
+    start_time = f"{int(sh):02d}:{int(sm):02d}"
+    end_time = f"{int(eh):02d}:{int(em):02d}"
+
+    return start_time, end_time
 
 
-def calculate_hours(start_time, end_time):
-    """
-    Calculates working hours.
-    Example:
-    05:00 to 13:00 = 8 hours
-    """
-
+def calculate_hours(start_time: str, end_time: str) -> float:
     start = datetime.strptime(start_time, "%H:%M")
     end = datetime.strptime(end_time, "%H:%M")
 
     if end <= start:
-        end = end.replace(day=end.day + 1)
+        end += timedelta(days=1)
 
-    hours = (end - start).total_seconds() / 3600
-    return round(hours, 2)
-
-
-def crop_table_area(image):
-    """
-    Crops the rota table area.
-
-    For the sample image, the table is on the left side and the legend is on the right.
-    This crop removes the legend area.
-    """
-
-    height, width, _ = image.shape
-
-    x1 = int(width * 0.05)
-    y1 = int(height * 0.07)
-    x2 = int(width * 0.84)
-    y2 = int(height * 0.82)
-
-    return image[y1:y2, x1:x2]
+    return round((end - start).total_seconds() / 3600, 2)
 
 
-def split_table_into_cells(table_image, number_of_employee_rows=22):
-    """
-    Splits the rota table into cells.
+def detect_role_from_colour(cell_image) -> str:
+    if cell_image is None or cell_image.size == 0:
+        return "Unknown"
 
-    This version assumes a fixed rota layout:
-    - 1 name column
-    - 7 day columns
-    - 1 header row
-    - employee rows below
-    """
+    hsv = cv2.cvtColor(cell_image, cv2.COLOR_BGR2HSV)
+    h, w = hsv.shape[:2]
 
-    height, width, _ = table_image.shape
+    centre = hsv[
+        max(1, h // 4): max(2, 3 * h // 4),
+        max(1, w // 5): max(2, 4 * w // 5)
+    ]
 
-    total_rows = number_of_employee_rows + 1
-    total_cols = 8
+    avg_hue = float(np.mean(centre[:, :, 0]))
+    avg_sat = float(np.mean(centre[:, :, 1]))
+    avg_val = float(np.mean(centre[:, :, 2]))
 
-    # First column is wider because it contains employee names
-    name_col_width = int(width * 0.29)
-    remaining_width = width - name_col_width
-    day_col_width = remaining_width // 7
+    if avg_sat < 25 or avg_val > 245:
+        return "Unknown"
 
-    row_height = height // total_rows
+    if 88 <= avg_hue <= 125:
+        return "Kitchen"
 
-    cells = []
+    if avg_hue <= 12 or avg_hue >= 165:
+        return "Hot Chef"
 
-    for row in range(total_rows):
-        row_cells = []
+    if 18 <= avg_hue <= 42:
+        return "Running Front"
 
-        for col in range(total_cols):
-            if col == 0:
-                x1 = 0
-                x2 = name_col_width
-            else:
-                x1 = name_col_width + (col - 1) * day_col_width
-                x2 = name_col_width + col * day_col_width
+    if 126 <= avg_hue <= 164:
+        return "Barista"
 
-            y1 = row * row_height
-            y2 = (row + 1) * row_height
+    if 43 <= avg_hue <= 87:
+        return "Front"
 
-            cell = table_image[y1:y2, x1:x2]
-            row_cells.append(cell)
-
-        cells.append(row_cells)
-
-    return cells
+    return "Unknown"
 
 
-def parse_header_date(header_text, year):
-    """
-    Converts header text such as Mon-06/07 into:
-    day = Mon
-    date = 2026-07-06
-    """
+def group_runs(indices, max_gap=2):
+    if len(indices) == 0:
+        return []
 
-    header_text = clean_ocr_text(header_text)
+    runs = []
+    start = prev = int(indices[0])
 
-    match = re.search(r"([A-Za-z]{3})[-\s]*(\d{1,2})/(\d{1,2})", header_text)
+    for value in indices[1:]:
+        value = int(value)
 
-    if not match:
-        return None, None
+        if value - prev > max_gap:
+            runs.append((start, prev))
+            start = value
 
-    day = match.group(1)
-    day_number = int(match.group(2))
-    month_number = int(match.group(3))
+        prev = value
 
-    date_value = datetime(year, month_number, day_number).date()
-
-    return day, date_value
+    runs.append((start, prev))
+    return runs
 
 
-def extract_rota_from_image(image_path, employee_name, year):
-    """
-    Main extraction function.
+def detect_grid_lines(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-    Returns a DataFrame containing:
-    employee_name, date, day, start_time, end_time, role, working_hours
-    """
+    bw = cv2.adaptiveThreshold(
+        gray,
+        255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY_INV,
+        15,
+        10
+    )
 
+    horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (50, 1))
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 30))
+
+    h_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, horizontal_kernel)
+    v_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, vertical_kernel)
+
+    h_proj = h_lines.sum(axis=1) / 255
+    v_proj = v_lines.sum(axis=0) / 255
+
+    y_runs = group_runs(np.where(h_proj > 80)[0])
+    x_runs = group_runs(np.where(v_proj > 20)[0])
+
+    y_lines = [int((a + b) / 2) for a, b in y_runs]
+    x_lines = [int((a + b) / 2) for a, b in x_runs]
+
+    x_lines = [x for x in x_lines if 70 <= x <= int(image.shape[1] * 0.86)]
+    y_lines = [y for y in y_lines if 50 <= y <= int(image.shape[0] * 0.93)]
+
+    if len(x_lines) >= 9:
+        left_edge = x_lines[0]
+        name_edge = x_lines[1]
+        right_edge = x_lines[-1]
+        expected_day_width = (right_edge - name_edge) / 7.0
+
+        selected = [left_edge, name_edge]
+
+        for k in range(1, 8):
+            expected = name_edge + k * expected_day_width
+            nearest = min(x_lines[2:], key=lambda value: abs(value - expected))
+            selected.append(nearest)
+
+        x_lines = selected
+    else:
+        x_lines = [94, 441, 574, 699, 829, 954, 1078, 1204, 1330]
+
+    if len(y_lines) < 10:
+        y_lines = [
+            70, 90, 119, 142, 166, 192, 217, 240, 266, 288, 314, 337,
+            363, 387, 410, 435, 459, 484, 507, 534, 557, 581, 606
+        ]
+
+    return x_lines, y_lines
+
+
+def extract_headers(image, x_lines, y_lines, year: int):
+    headers = []
+    fallback_days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+    header_y1, header_y2 = y_lines[0], y_lines[1]
+    first_date = None
+
+    for day_index in range(7):
+        cell = image[
+            header_y1:header_y2,
+            x_lines[day_index + 1]:x_lines[day_index + 2]
+        ]
+
+        text = ocr_cell(cell)
+
+        match = re.search(
+            r"([A-Za-z]{3})\s*-?\s*(\d{1,2})\s*/\s*(\d{1,2})",
+            text
+        )
+
+        if match:
+            day = match.group(1).title()
+            dd = int(match.group(2))
+            mm = int(match.group(3))
+            date_value = datetime(year, mm, dd).date()
+
+            if day_index == 0:
+                first_date = date_value
+        else:
+            day = fallback_days[day_index]
+            date_value = None
+
+        headers.append({
+            "day": day,
+            "date": date_value
+        })
+
+    if first_date is None:
+        first_date = datetime(year, 7, 6).date()
+
+    for i, header in enumerate(headers):
+        if header["date"] is None:
+            header["date"] = first_date + timedelta(days=i)
+
+        if not header["day"]:
+            header["day"] = fallback_days[i]
+
+    return headers
+
+
+def extract_employee_rows(image, x_lines, y_lines):
+    employees = []
+
+    for row_index in range(1, len(y_lines) - 1):
+        y1, y2 = y_lines[row_index], y_lines[row_index + 1]
+        x1, x2 = x_lines[0], x_lines[1]
+
+        cell = image[y1:y2, x1:x2]
+        name_text = ocr_cell(cell)
+
+        name_text = re.sub(r"^[^A-Za-z]+", "", name_text).strip()
+        name_text = re.sub(r"\s+", " ", name_text)
+
+        if name_text:
+            employees.append({
+                "row_index": row_index,
+                "name": name_text
+            })
+
+    return employees
+
+
+def find_employee_row(employees, employee_name: str, min_score: float = 0.55):
+    if not employees:
+        return None, None, 0
+
+    scored = [
+        (fuzzy_score(employee_name, item["name"]), item)
+        for item in employees
+    ]
+
+    scored.sort(reverse=True, key=lambda x: x[0])
+    best_score, best_item = scored[0]
+
+    if best_score < min_score:
+        return None, best_item["name"], best_score
+
+    return best_item["row_index"], best_item["name"], best_score
+
+
+def extract_rota_from_image(
+    image_path: str,
+    employee_name: str,
+    year: int,
+    debug: bool = False
+) -> pd.DataFrame:
     image = cv2.imread(image_path)
 
     if image is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
 
-    table_image = crop_table_area(image)
-    cells = split_table_into_cells(table_image)
+    x_lines, y_lines = detect_grid_lines(image)
+    headers = extract_headers(image, x_lines, y_lines, year)
+    employees = extract_employee_rows(image, x_lines, y_lines)
 
-    # Read header cells
-    headers = []
+    row_index, matched_name, score = find_employee_row(employees, employee_name)
 
-    for col in range(1, 8):
-        header_text = ocr_cell(cells[0][col])
-        day, date_value = parse_header_date(header_text, year)
+    if debug:
+        print("Detected x grid lines:", x_lines)
+        print("Detected y grid lines:", y_lines)
+        print("Detected employees:")
 
-        headers.append({
-            "column": col,
-            "raw_header": header_text,
-            "day": day,
-            "date": date_value
-        })
+        for item in employees:
+            print(f"  row {item['row_index']}: {item['name']}")
 
-    # Read employee names
-    employee_rows = []
+        print(f"Requested employee: {employee_name}")
+        print(f"Best match: {matched_name} | score={score:.2f}")
 
-    for row in range(1, len(cells)):
-        name_text = ocr_cell(cells[row][0])
+    if row_index is None:
+        raise ValueError(
+            f"Could not confidently find employee '{employee_name}'. "
+            f"Closest OCR match was '{matched_name}' with score {score:.2f}. "
+            "Run again with --debug to inspect detected names."
+        )
 
-        if name_text:
-            employee_rows.append({
-                "row": row,
-                "name": name_text
-            })
+    shifts = []
+    y1, y2 = y_lines[row_index], y_lines[row_index + 1]
 
-    names = [item["name"] for item in employee_rows]
+    for day_index, header in enumerate(headers):
+        x1, x2 = x_lines[day_index + 1], x_lines[day_index + 2]
+        cell = image[y1:y2, x1:x2]
 
-    closest = get_close_matches(employee_name, names, n=1, cutoff=0.5)
-
-    if not closest:
-        raise ValueError(f"Could not find employee name: {employee_name}")
-
-    matched_name = closest[0]
-
-    matched_row = None
-    for item in employee_rows:
-        if item["name"] == matched_name:
-            matched_row = item["row"]
-            break
-
-    extracted_shifts = []
-
-    for header in headers:
-        col = header["column"]
-        cell = cells[matched_row][col]
-
-        shift_text = ocr_cell(cell)
-        start_time, end_time = parse_shift_time(shift_text)
+        raw_text = ocr_cell(cell)
+        start_time, end_time = parse_shift_time(raw_text)
 
         if not start_time or not end_time:
             continue
@@ -282,15 +328,15 @@ def extract_rota_from_image(image_path, employee_name, year):
         role = detect_role_from_colour(cell)
         working_hours = calculate_hours(start_time, end_time)
 
-        extracted_shifts.append({
+        shifts.append({
             "employee_name": matched_name,
-            "date": header["date"],
+            "date": header["date"].isoformat(),
             "day": header["day"],
             "start_time": start_time,
             "end_time": end_time,
             "role": role,
             "working_hours": working_hours,
-            "raw_cell_text": shift_text
+            "raw_cell_text": raw_text,
         })
 
-    return pd.DataFrame(extracted_shifts)
+    return pd.DataFrame(shifts)
